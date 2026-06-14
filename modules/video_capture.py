@@ -82,7 +82,11 @@ class VideoCapturer:
             # post-open changes (MSMF, V4L2). DSHOW ignores these, but the
             # construction params above already handled it.
             if platform.system() != "Windows":
-                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+                # macOS (AVFoundation) returns black frames when MJPG is forced;
+                # it negotiates its native format on its own. Only set MJPG on
+                # Linux/V4L2 where it's needed for bandwidth.
+                if platform.system() != "Darwin":
+                    self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
                 self.cap.set(cv2.CAP_PROP_FPS, fps)

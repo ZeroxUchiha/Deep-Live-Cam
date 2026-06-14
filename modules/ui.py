@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
 )
 
 import modules.globals
+import modules.hair_transplant as hair_transplant
 import modules.metadata
 from modules.capturer import get_video_frame, get_video_frame_total
 from modules.face_analyser import (
@@ -314,6 +315,7 @@ def save_switch_states():
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
         "mouth_mask_size": modules.globals.mouth_mask_size,
+        "hair_swap": modules.globals.hair_swap,
     }
     try:
         with open("switch_states.json", "w") as f:
@@ -338,6 +340,7 @@ def load_switch_states():
         modules.globals.live_resizable = state.get("live_resizable", False)
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
+        modules.globals.hair_swap = state.get("hair_swap", False)
         # Mouth mask always starts disabled (slider at 0) on launch,
         # regardless of the persisted value — enable it explicitly each session.
         modules.globals.mouth_mask_size = 0.0
@@ -594,6 +597,8 @@ class MainWindow(QMainWindow):
                                  "Fix blue/green color cast from some webcams")
         self.sw_show_fps = make("show_fps", "Show FPS",
                                 "Display frames-per-second counter on the live preview")
+        self.sw_hair = make("hair_swap", "Hair swap",
+                            "Transplant the source person's hairstyle onto the live head (best when frontal)")
 
         # Map faces is special — closes mapper when toggled off.
         self.sw_map_faces = _Switch(_("Map faces"), modules.globals.map_faces,
@@ -606,13 +611,16 @@ class MainWindow(QMainWindow):
             self.sw_keep_frames, self.sw_many_faces,
             self.sw_map_faces, self.sw_show_fps,
             self.sw_poisson, self.sw_color_fix,
+            self.sw_hair,
         ]
         for i, w in enumerate(items):
             grid.addWidget(w, i // 2, i % 2)
 
-        # Face enhancer dropdown
+        # Face enhancer dropdown — start on a fresh row after the switches.
+        # ceil(len/2) so an odd switch count doesn't collide with this row.
+        enhancer_row = (len(items) + 1) // 2
         enhancer_label = QLabel(_("Face Enhancer:"))
-        grid.addWidget(enhancer_label, len(items) // 2, 0)
+        grid.addWidget(enhancer_label, enhancer_row, 0)
 
         self.cb_enhancer = QComboBox()
         self.cb_enhancer.addItems(["None", "GFPGAN", "GPEN-512", "GPEN-256"])
@@ -626,7 +634,7 @@ class MainWindow(QMainWindow):
         self.cb_enhancer.setCurrentText(initial)
         self.cb_enhancer.currentTextChanged.connect(self._on_enhancer_change)
         self.cb_enhancer.setToolTip(_("Select a face enhancement model (None = no enhancement)"))
-        grid.addWidget(self.cb_enhancer, len(items) // 2, 1)
+        grid.addWidget(self.cb_enhancer, enhancer_row, 1)
 
         return card
 
@@ -1046,7 +1054,10 @@ class _ProcessingWorker(QThread):
     def run(self) -> None:
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
         source_image = None
+        source_img_bgr = None
         last_source_path = None
+        warned_no_source = False
+        hair_swap_warned = False
         prev_time = time.time()
         fps_update_interval = 0.5
         frame_count = 0
@@ -1066,84 +1077,132 @@ class _ProcessingWorker(QThread):
             if modules.globals.live_mirror:
                 temp_frame = gpu_flip(temp_frame, 1)
 
-            if not modules.globals.map_faces:
-                if (
-                    modules.globals.source_path
-                    and modules.globals.source_path != last_source_path
-                ):
-                    last_source_path = modules.globals.source_path
-                    source_image = get_one_face(imread_unicode(modules.globals.source_path))
-
-                det_count += 1
-                if det_count % det_interval == 0:
-                    if modules.globals.many_faces:
-                        cached_target_face = None
-                        cached_many_faces = detect_many_faces_fast(temp_frame)
-                    else:
-                        cached_target_face = detect_one_face_fast(temp_frame)
-                        cached_many_faces = None
-
-                cached_faces = None
-                if cached_many_faces:
-                    cached_faces = cached_many_faces
-                elif cached_target_face is not None:
-                    cached_faces = [cached_target_face]
-
-                # Fast detection skips the 2d106 landmark model, but the mouth
-                # mask needs it. Attach landmarks on demand (computed once per
-                # detection cycle — the helper no-ops if already present).
-                if modules.globals.mouth_mask and cached_faces:
-                    ensure_landmarks(temp_frame, cached_faces)
-
-                for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
+            try:
+                if not modules.globals.map_faces:
+                    if (
+                        modules.globals.source_path
+                        and modules.globals.source_path != last_source_path
+                    ):
+                        last_source_path = modules.globals.source_path
+                        source_img_bgr = imread_unicode(modules.globals.source_path)
+                        source_image = get_one_face(source_img_bgr)
+                        if source_image is None:
+                            print(
+                                "[webcam] No face detected in the source image — "
+                                "swap will be skipped. Use a clear, front-facing photo.",
+                                flush=True,
                             )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
+
+                    if source_image is None and not warned_no_source:
+                        warned_no_source = True
+                        print(
+                            "[webcam] No source face loaded — select a Source image "
+                            "to enable face swap.",
+                            flush=True,
+                        )
+
+                    det_count += 1
+                    if det_count % det_interval == 0:
+                        if modules.globals.many_faces:
+                            cached_target_face = None
+                            cached_many_faces = detect_many_faces_fast(temp_frame)
+                        else:
+                            cached_target_face = detect_one_face_fast(temp_frame)
+                            cached_many_faces = None
+
+                    cached_faces = None
+                    if cached_many_faces:
+                        cached_faces = cached_many_faces
+                    elif cached_target_face is not None:
+                        cached_faces = [cached_target_face]
+
+                    # Fast detection skips the 2d106 landmark model, but the mouth
+                    # mask needs it. Attach landmarks on demand (computed once per
+                    # detection cycle — the helper no-ops if already present).
+                    if modules.globals.mouth_mask and cached_faces:
+                        ensure_landmarks(temp_frame, cached_faces)
+
+                    for fp in frame_processors:
+                        if fp.NAME == "DLC.FACE-ENHANCER":
+                            if modules.globals.fp_ui["face_enhancer"]:
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
+                            if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
+                            if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-SWAPPER":
+                            swapped_bboxes = []
+                            if modules.globals.many_faces and cached_many_faces:
+                                result = temp_frame.copy()
+                                for t_face in cached_many_faces:
+                                    result = fp.swap_face(source_image, t_face, result)
+                                    if hasattr(t_face, "bbox") and t_face.bbox is not None:
+                                        swapped_bboxes.append(t_face.bbox.astype(int))
+                                temp_frame = result
+                            elif cached_target_face is not None:
+                                temp_frame = fp.swap_face(
+                                    source_image, cached_target_face, temp_frame
+                                )
+                                if (
+                                    hasattr(cached_target_face, "bbox")
+                                    and cached_target_face.bbox is not None
+                                ):
+                                    swapped_bboxes.append(cached_target_face.bbox.astype(int))
+                            temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
+                        else:
+                            temp_frame = fp.process_frame(source_image, temp_frame)
+
+                    # Transplant the source person's hairstyle on top of the
+                    # swap (single-face path only). No-ops if disabled, the
+                    # parsing model is missing, or no source hair is found.
+                    if modules.globals.hair_swap:
+                        if (
+                            source_image is not None
+                            and source_img_bgr is not None
+                            and cached_target_face is not None
+                        ):
+                            temp_frame = hair_transplant.apply_hair(
+                                temp_frame,
+                                modules.globals.source_path,
+                                source_img_bgr,
+                                source_image,
+                                cached_target_face,
                             )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
+                        elif not hair_swap_warned:
+                            hair_swap_warned = True
+                            print(
+                                "[hair] hair_swap ON but skipped: "
+                                f"source_face={source_image is not None}, "
+                                f"source_img={source_img_bgr is not None}, "
+                                f"target_face={cached_target_face is not None}",
+                                flush=True,
                             )
-                    elif fp.NAME == "DLC.FACE-SWAPPER":
-                        swapped_bboxes = []
-                        if modules.globals.many_faces and cached_many_faces:
-                            result = temp_frame.copy()
-                            for t_face in cached_many_faces:
-                                result = fp.swap_face(source_image, t_face, result)
-                                if hasattr(t_face, "bbox") and t_face.bbox is not None:
-                                    swapped_bboxes.append(t_face.bbox.astype(int))
-                            temp_frame = result
-                        elif cached_target_face is not None:
-                            temp_frame = fp.swap_face(
-                                source_image, cached_target_face, temp_frame
-                            )
-                            if (
-                                hasattr(cached_target_face, "bbox")
-                                and cached_target_face.bbox is not None
-                            ):
-                                swapped_bboxes.append(cached_target_face.bbox.astype(int))
-                        temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
-                    else:
-                        temp_frame = fp.process_frame(source_image, temp_frame)
-            else:
-                modules.globals.target_path = None
-                for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
+                else:
+                    modules.globals.target_path = None
+                    for fp in frame_processors:
+                        if fp.NAME == "DLC.FACE-ENHANCER":
+                            if modules.globals.fp_ui["face_enhancer"]:
+                                temp_frame = fp.process_frame_v2(temp_frame)
+                        elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
+                            fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
+                            if modules.globals.fp_ui.get(fp_key, False):
+                                temp_frame = fp.process_frame_v2(temp_frame)
+                        else:
                             temp_frame = fp.process_frame_v2(temp_frame)
-                    elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
-                        fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
-                        if modules.globals.fp_ui.get(fp_key, False):
-                            temp_frame = fp.process_frame_v2(temp_frame)
-                    else:
-                        temp_frame = fp.process_frame_v2(temp_frame)
+            except Exception as exc:
+                # A bad frame must never kill the worker — that would freeze the
+                # swap for the rest of the session. Log once-ish and show the
+                # raw frame instead.
+                temp_frame = frame
+                print(f"[webcam] frame processing error (skipped): {exc}", flush=True)
 
             current_time = time.time()
             frame_count += 1

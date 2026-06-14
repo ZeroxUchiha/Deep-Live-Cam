@@ -177,7 +177,15 @@ def limit_resources() -> None:
             kernel32.SetProcessWorkingSetSize(-1, ctypes.c_size_t(memory), ctypes.c_size_t(memory))
         else:
             import resource
-            resource.setrlimit(resource.RLIMIT_DATA, (memory, memory))
+            try:
+                soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+                # never request more than the existing hard limit (macOS rejects it)
+                if hard != resource.RLIM_INFINITY:
+                    memory = min(memory, hard)
+                resource.setrlimit(resource.RLIMIT_DATA, (memory, hard))
+            except (ValueError, OSError):
+                # some platforms (notably macOS) don't allow tightening RLIMIT_DATA
+                pass
 
 
 def release_resources() -> None:
